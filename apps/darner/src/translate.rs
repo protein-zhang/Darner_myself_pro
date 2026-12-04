@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use darner_shader::emit::host::{self, Host};
 use darner_shader::emit::{self, validator::Validator};
 use darner_shader::structure::{self, Atom, LaneExit};
@@ -155,6 +155,15 @@ struct Checks<'a> {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// A missing scan root is an input error. Once inside a title folder, keep
+/// walking past inaccessible entries so the rest can still be translated.
+fn scan_entries(root: &Path) -> impl Iterator<Item = Result<walkdir::DirEntry>> {
+    walkdir::WalkDir::new(root).into_iter().filter_map(|entry| match entry {
+        Err(e) if e.depth() > 0 => None,
+        entry => Some(entry.context("cannot scan shader input")),
+    })
+}
+
 /// `translate --warm <file>`: the containers whose hash the file names are
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
@@ -192,7 +201,8 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in scan_entries(root) {
+            let entry = entry?;
             // Avoid reading common texture, media, audio, and metadata packs.
             // They cannot contain shader containers and are frequent in title dumps.
             if !entry.file_type().is_file()
@@ -261,8 +271,13 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("DARNER_EMIT_DUMP") {
+    for dir in ["DARNER_EMIT_DUMP", "DARNER_FAIL_DUMP"].into_iter().filter_map(std::env::var_os) {
         darner_core::ensure_outside_repo(Path::new(&dir))?;
+    }
+    if let Ok(spec) = std::env::var("DARNER_DUMP_MATCH")
+        && let Some((dir, _)) = spec.split_once(';')
+    {
+        darner_core::ensure_outside_repo(Path::new(dir))?;
     }
     let paths = crate::default_paths(paths)?;
     // `DARNER_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -296,10 +311,8 @@ pub fn run(
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in scan_entries(root) {
+            let entry = entry?;
             if !entry.file_type().is_file()
                 || !may_hold_shaders(entry.path())
                 || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
@@ -564,7 +577,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     // Counted first, from metadata alone, so progress has a total to print against.
     let mut files = Vec::new();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+        for entry in scan_entries(root) {
+            let entry = entry?;
             if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
@@ -1166,21 +1180,36 @@ mod tests {
         );
     }
 
-    /// Shader dumps are game-derived, so a dump directory in the repo is refused.
+    /// Shader dumps are game-derived, so a dump directory in the repo is refused, by
+    /// `translate` and by `shader-info`, before either reads anything.
     #[test]
-    fn emit_dump_inside_repo_is_refused() {
-        // SAFETY: no other test in this binary touches the environment.
-        unsafe { std::env::set_var("DARNER_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
+    fn dump_inside_repo_is_refused() {
+        let repo = env!("CARGO_MANIFEST_DIR");
         let missing = std::env::temp_dir().join("darner-translate-no-such-dir");
-        let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
-        // SAFETY: as above; unset so a later test's `run` is not refused.
-        unsafe { std::env::remove_var("DARNER_EMIT_DUMP") };
-        assert!(
-            matches!(
-                err.downcast_ref(),
-                Some(darner_core::PolicyError::InsideRepo { .. })
-            ),
-            "{err}"
-        );
+        for (switch, value, shader_info) in [
+            ("DARNER_EMIT_DUMP", repo.to_owned(), false),
+            ("DARNER_FAIL_DUMP", repo.to_owned(), false),
+            ("DARNER_DUMP_MATCH", format!("{repo};#"), false),
+            ("DARNER_SHADER_SAVE", repo.to_owned(), true),
+        ] {
+            // SAFETY: no other test in this binary touches the environment, and this one
+            // sets one switch at a time.
+            unsafe { std::env::set_var(switch, &value) };
+            let err = if shader_info {
+                crate::shader::run(vec![missing.clone()], false, false)
+            } else {
+                super::run(vec![missing.clone()], false, false, false, Some(1))
+            }
+            .unwrap_err();
+            // SAFETY: as above; unset so a later run is not refused.
+            unsafe { std::env::remove_var(switch) };
+            assert!(
+                matches!(
+                    err.downcast_ref(),
+                    Some(darner_core::PolicyError::InsideRepo { .. })
+                ),
+                "{switch}: {err}"
+            );
+        }
     }
 }

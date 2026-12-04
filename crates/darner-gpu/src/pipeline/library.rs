@@ -99,11 +99,30 @@ fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::F
     loop {
         #[allow(clippy::incompatible_msrv)]
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => {
+                remove_leftovers(dir);
+                return Some(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < wait => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(_) => return None,
+        }
+    }
+}
+
+/// Removes the temporary library files (`host-pipelines.tmp-<pid>` of a
+/// save, `host-pipelines.tmp` of a compaction) of runs that ended while
+/// writing one: they are sized to the whole library, a run's process id
+/// differs from the last, and nothing else removed them. Only with
+/// [`writer`] held, so no other run is writing one.
+fn remove_leftovers(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("host-pipelines.tmp") {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(file = %entry.path().display(), "a library file a run left unfinished is removed"),
+                Err(e) => tracing::debug!(file = %entry.path().display(), %e, "a library file a run left unfinished stays for now"),
+            }
         }
     }
 }
@@ -279,6 +298,9 @@ impl Blob {
 /// whether the view's pages were let go since ([`trim`]).
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
+/// The mapped library file, held open ([`holds`]): the removal report
+/// reads a page that reads as zeros in the view from the file itself.
+static VIEW_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the view let go so far, for the memory line.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -392,6 +414,27 @@ impl Drop for Call {
     }
 }
 
+/// For a crash report (the crashing thread runs it): the library calls running, this
+/// thread's marked. Never waits on the list's lock (the crash may be inside it).
+pub(crate) fn running_calls_at_crash() -> String {
+    let Ok(calls) = CALLS.try_lock() else {
+        return String::new();
+    };
+    let (me, now) = (crate::host::thread_id(), crate::host::now_us());
+    let mut text = String::new();
+    for (thread, what, name, since) in calls.iter() {
+        use std::fmt::Write;
+        let _ = write!(
+            text,
+            "{}pipeline {what} of {name} for {:.1} ms{}",
+            if text.is_empty() { "" } else { "; " },
+            now.saturating_sub(*since) as f64 / 1000.0,
+            if *thread == me { " (this thread)" } else { "" }
+        );
+    }
+    text
+}
+
 /// For the report when the host device is removed: the library calls
 /// running at that moment, whether this run replaced the mapped file and
 /// let its pages go, and how many pages of the mapping read as zeros now.
@@ -446,6 +489,7 @@ pub(crate) fn removal_note() -> String {
     // SAFETY: the view lives as long as the library, which is never dropped.
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
+    let mut zeros: Vec<usize> = Vec::new();
     for (n, page) in bytes.chunks(4096).enumerate() {
         if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
             break;
@@ -456,13 +500,47 @@ pub(crate) fn removal_note() -> String {
             if first.is_none() {
                 first = Some(n);
             }
+            if zeros.len() < 64 {
+                zeros.push(n);
+            }
         }
     }
     let _ = write!(text, "; {zero} of the {looked} pages looked at read as zeros now");
     if let Some(first) = first {
-        let _ = write!(text, " (the first is page {first}): the library's contents were lost there");
+        let _ = write!(text, " (the first is page {first})");
+        // The file itself (the handle held, so the one mapped even after
+        // a save renamed another over its name): zeros there too are the
+        // driver's own (Intel's libraries had 18 to 60 such pages, NVIDIA's
+        // and AMD's none), data there was lost from the view.
+        match file_pages_with_data(&zeros) {
+            Some((0, read)) => {
+                let _ = write!(text, "; the file holds zeros in all {read} of them read again: the library's own, nothing lost");
+            }
+            Some((data, read)) => {
+                let _ = write!(text, "; the file holds data in {data} of {read} read again: the library's contents were lost there");
+            }
+            None => text.push_str(": the library's contents were lost there (the file could not be read again)"),
+        }
     }
     text
+}
+
+/// Of the view's `pages`, how many hold a byte that is not zero in the
+/// mapped file itself, and how many were read; `None` without the file.
+fn file_pages_with_data(pages: &[usize]) -> Option<(usize, usize)> {
+    use std::os::windows::fs::FileExt;
+    let file = VIEW_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let file = file.as_ref()?;
+    let mut page = [0u8; 4096];
+    let (mut data, mut read) = (0, 0);
+    for &n in pages {
+        let got = file.seek_read(&mut page, n as u64 * 4096).ok()?;
+        read += 1;
+        if page[..got].iter().any(|&b| b != 0) {
+            data += 1;
+        }
+    }
+    Some((data, read))
 }
 
 /// Lets the mapped library file's pages go from the process's memory once
@@ -697,6 +775,8 @@ fn library() -> Option<&'static Library> {
                     library.mapped_scoped = loaded_scoped;
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                    *VIEW_FILE.lock().unwrap_or_else(|e| e.into_inner()) =
+                        file._file.as_ref().and_then(|f| f.try_clone().ok());
                 }
                 library
             });
@@ -967,6 +1047,9 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
+        // Named for a crash report too: a driver's compiler that faults here (AMD's amdxc64,
+        // the same offsets on several PCs) was otherwise named by its offset alone.
+        let _call = call("make", name);
         return create();
     };
     let began = std::time::Instant::now();
@@ -1035,10 +1118,14 @@ pub(crate) fn pipeline(
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        // E_INVALIDARG is how a library answers for a name it does not hold: a pipeline not
+        // stored yet, not a fault (it read as one in #297's removal report).
+        let why = if refused.code() == windows::Win32::Foundation::E_INVALIDARG {
+            "not in the library yet".to_owned()
+        } else {
+            format!("the library did not load it: {refused}")
+        };
+        format!("pipeline library: made {label} in {:.1} ms ({why})", began.elapsed().as_secs_f64() * 1e3)
     });
     note_live(&wide, &pso);
     let _all = one_call();
@@ -1183,9 +1270,31 @@ fn store_waiting(library: &Library) {
 /// faults. The save at exit (`now`) is unchanged, so nothing made is lost
 /// unless the process ends without one.
 pub(crate) fn save(now: bool) {
+    let _ = save_inner(now);
+}
+
+/// A preload's workers have joined. The launcher can only mark it complete
+/// after the final write succeeds and the library has no pending entries.
+pub(super) fn save_preload() -> std::io::Result<()> {
+    let saved = save_inner(true);
+    let pending = library().map_or(0, |library| library.added.load(Ordering::Relaxed));
+    check_preload_save(saved, pending)
+}
+
+fn check_preload_save(saved: std::io::Result<usize>, pending: u64) -> std::io::Result<()> {
+    saved?;
+    if pending > 0 {
+        return Err(std::io::Error::other(format!(
+            "{pending} host pipeline library entries remain unsaved"
+        )));
+    }
+    Ok(())
+}
+
+fn save_inner(now: bool) -> std::io::Result<usize> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
-    let Some(dir) = DIR.get() else { return };
+    let Some(dir) = DIR.get() else { return Ok(0) };
     // Keep periodic and shutdown saves in order through publication.
     let mut last = if now {
         LAST.lock().unwrap_or_else(|e| e.into_inner())
@@ -1193,7 +1302,7 @@ pub(crate) fn save(now: bool) {
         match LAST.try_lock() {
             Ok(last) => last,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(0),
         }
     };
     let every = if crate::residency::pressured() {
@@ -1210,7 +1319,7 @@ pub(crate) fn save(now: bool) {
             if library().is_some_and(|library| library.added.load(Ordering::Relaxed) > 0) {
                 follow_up(held);
             }
-            return;
+            return Ok(0);
         }
     }
     *last = Some(std::time::Instant::now());
@@ -1226,15 +1335,15 @@ pub(crate) fn save(now: bool) {
             follow_up(every);
         }
     }
-    let bytes = match saved {
-        Ok(bytes) => bytes,
+    let bytes = match &saved {
+        Ok(bytes) => *bytes,
         Err(error) => {
             tracing::warn!(%error, "host pipeline library not saved");
             0
         }
     };
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 {
-        return;
+        return saved;
     }
     // Both lists describe title pipelines and stay shared across adapters.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
@@ -1258,6 +1367,7 @@ pub(crate) fn save(now: bool) {
             tracing::warn!(%error, "shared pipeline lists not saved");
         }
     }
+    saved
 }
 
 /// How long [`save`] holds a save back: what is left of the interval since the
@@ -1469,10 +1579,23 @@ fn keep_bytes() -> u64 {
 /// world's. That RTX run used about 2,700.
 const COMPACT_LEAST: usize = 1000;
 
-/// Whether a library of `bytes`, at the end of a run that used `used`
-/// pipelines, is rebuilt from those alone.
-fn compacts(bytes: u64, used: usize, keep: u64) -> bool {
-    keep != 0 && bytes > keep && used >= COMPACT_LEAST
+/// A run shorter than this (`DARNER_LIBRARY_KEEP_MIN_S`, 600; 0: any)
+/// leaves the library as it is too. Loading the world alone uses some 4,000
+/// pipelines, so a run that looked at the world for half a minute passes
+/// [`COMPACT_LEAST`], and the library is rebuilt from that short run's set:
+/// on 2026-12-01 (a VIctory run with the same rule and a 400 MB keep) 1.09
+/// → 0.22 GB, and the next run made ~300 pipelines again in the world.
+fn keep_least_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("DARNER_LIBRARY_KEEP_MIN_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(600) * 1000
+    })
+}
+
+/// Whether a library of `bytes`, at the end of a run of `ran_ms` that used
+/// `used` pipelines, is rebuilt from those alone.
+fn compacts(bytes: u64, used: usize, keep: u64, ran_ms: u64, least_ms: u64) -> bool {
+    keep != 0 && bytes > keep && used >= COMPACT_LEAST && ran_ms >= least_ms
 }
 
 /// What [`rebuild`] put in the new library: pipelines kept, names that
@@ -1566,12 +1689,15 @@ fn compact() {
     let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
     let before = unsafe { library.library.GetSerializedSize() } as u64;
-    if !compacts(before, live.len(), keep_bytes()) {
+    let ran_ms = crate::host::now_ms();
+    if !compacts(before, live.len(), keep_bytes(), ran_ms, keep_least_ms()) {
         if keep_bytes() != 0 && before > keep_bytes() {
             tracing::info!(
                 bytes = before,
                 used = live.len(),
-                "host pipeline library not rebuilt: this run used too few pipelines"
+                ran_s = ran_ms / 1000,
+                least_s = keep_least_ms() / 1000,
+                "host pipeline library not rebuilt: this run used too few pipelines or was shorter than DARNER_LIBRARY_KEEP_MIN_S"
             );
         }
         return;
@@ -1792,6 +1918,17 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Whether `key` is on the early list itself (`DARNER_EARLY_ALL` aside).
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// The early list's entry for the sample-mask variant of the title pipeline with `key`
+/// ([`super::make::masked_drawn`]).
+pub(crate) fn masked_entry(key: &str) -> String {
+    format!("{key}+mask")
+}
+
 /// The keys of the early list: the pipelines earlier runs drew with.
 pub(crate) fn early_keys() -> HashSet<String> {
     used().clone().unwrap_or_default()
@@ -1813,6 +1950,33 @@ pub(crate) fn note_used(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A crash names the pipeline being made, on the crashing thread.
+    #[test]
+    fn a_crash_names_the_pipeline_being_made() {
+        label("[vertex 1, pixel 2]".to_owned());
+        let made = call("make", "crash-test-pipeline");
+        let note = running_calls_at_crash();
+        assert!(note.contains("make of crash-test-pipeline") && note.contains("(this thread)"), "{note}");
+        drop(made);
+        assert!(!running_calls_at_crash().contains("crash-test-pipeline"));
+    }
+
+    /// A page that reads as zeros in the view is read again from the file:
+    /// zeros there count as the library's own, data there as lost.
+    #[test]
+    fn zero_pages_are_read_again_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library");
+        let mut bytes = vec![0u8; 3 * 4096];
+        bytes[4096 + 17] = 5;
+        std::fs::write(&path, &bytes).unwrap();
+        *VIEW_FILE.lock().unwrap() = Some(std::fs::File::open(&path).unwrap());
+        assert_eq!(file_pages_with_data(&[0, 2]), Some((0, 2)));
+        assert_eq!(file_pages_with_data(&[0, 1, 2]), Some((1, 3)));
+        *VIEW_FILE.lock().unwrap() = None;
+        assert_eq!(file_pages_with_data(&[0]), None);
+    }
+
     use super::*;
 
     /// A size the host cannot give is refused, not fatal; others are zeros.
@@ -1838,10 +2002,13 @@ mod tests {
     #[test]
     fn only_large_libraries_of_runs_that_reached_the_world_are_rebuilt() {
         let gb = 1u64 << 30;
-        assert!(compacts(5 * gb, 2700, gb));
-        assert!(!compacts(gb / 2, 2700, gb), "small enough");
-        assert!(!compacts(5 * gb, 200, gb), "a run that ended at the menu");
-        assert!(!compacts(5 * gb, 2700, 0), "switched off");
+        let (long, least) = (20 * 60_000, 600_000);
+        assert!(compacts(5 * gb, 2700, gb, long, least));
+        assert!(!compacts(gb / 2, 2700, gb, long, least), "small enough");
+        assert!(!compacts(5 * gb, 200, gb, long, least), "a run that ended at the menu");
+        assert!(!compacts(5 * gb, 2700, 0, long, least), "switched off");
+        assert!(!compacts(5 * gb, 4000, gb, 90_000, least), "half a minute in the world");
+        assert!(compacts(5 * gb, 4000, gb, 90_000, 0), "no least time");
     }
 
     /// A rebuilt library holds what it was given, each name once, and
@@ -2278,6 +2445,53 @@ mod tests {
         assert_eq!(Arc::strong_count(&pso_a1), 1);
         assert_eq!(Arc::strong_count(&pso_b), 1);
         assert_eq!(Arc::strong_count(&pso_c), 1);
+    }
+
+    /// What a run that ended while saving left (it was sized to the whole
+    /// library) goes once the writer lock is taken; other files stay.
+    #[test]
+    fn the_writer_lock_removes_unfinished_library_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["host-pipelines.tmp-1234", "host-pipelines.tmp", LIBRARY_FILE, "early-pipelines.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let _lock = writer(dir.path(), std::time::Duration::ZERO).expect("acquire writer lock");
+        let mut left: Vec<String> =
+            std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["early-pipelines.txt", LIBRARY_FILE, LOCK_FILE]);
+    }
+
+    #[test]
+    fn preload_requires_the_final_library_entries_to_be_saved() {
+        assert!(check_preload_save(Ok(0), 0).is_ok(), "an already warm library needs no write");
+        assert!(check_preload_save(Ok(0), 2).is_err(), "a skipped write still has pending entries");
+        assert!(check_preload_save(Ok(4096), 1).is_err(), "an entry deferred during the write still needs saving");
+    }
+
+    #[test]
+    fn preload_can_retry_a_failed_library_publication() {
+        let Some(device) = crate::host::host().and_then(|host| host.device.cast::<ID3D12Device1>().ok()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let cache = blocked.join("adapter");
+        let mut library = open(&device, Blob::None).expect("an empty library");
+        library.cache = Some(cache.clone());
+        library.added.store(1, Ordering::Relaxed);
+
+        let failed = save_library(&library, true);
+        let kind = failed.as_ref().unwrap_err().kind();
+        let pending = library.added.load(Ordering::Relaxed);
+        assert_eq!(pending, 1);
+        assert_eq!(check_preload_save(failed, pending).unwrap_err().kind(), kind);
+
+        std::fs::remove_file(&blocked).unwrap();
+        let saved = save_library(&library, true);
+        assert!(check_preload_save(saved, library.added.load(Ordering::Relaxed)).is_ok());
+        assert!(cache.join(LIBRARY_FILE).is_file());
     }
 
     #[test]

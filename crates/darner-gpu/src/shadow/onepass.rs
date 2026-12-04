@@ -64,20 +64,25 @@ pub(crate) fn mode() -> Mode {
 
 pub(crate) fn on() -> bool {
     #[cfg(test)]
-    if FORCE.load(Ordering::Relaxed) {
+    if FORCE.get() {
         return true;
     }
     mode() != Mode::Off
 }
 
-/// Tests: the refreshes write into a window when one is open, whatever the
-/// environment says (the take, which reads [`mode`], stays as it says).
+// Tests: the refreshes of the thread that asked write into a window when
+// one is open, whatever the environment says (the take, which reads
+// [`mode`], stays as it says). Only that thread's: other tests' refreshes,
+// run beside it, wrote into its window and took their runs from the
+// copies both checked (a few full-suite runs in ten failed).
 #[cfg(test)]
-static FORCE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 pub(crate) fn force_on() {
-    FORCE.store(true, Ordering::Relaxed);
+    FORCE.set(true);
 }
 
 /// Bytes of a run a refresh gathers before it writes them into the window:
@@ -707,7 +712,7 @@ mod tests {
                     // A refresh of changed word runs, some over page ends.
                     0 | 1 => {
                         let mut em = begin(&slot, cpu.as_ptr()).expect("open");
-                        let mut at = rng(&mut seed) % (LEN / 2) & !3;
+                        let mut at = (rng(&mut seed) % (LEN / 2)) & !3;
                         for _ in 0..1 + rng(&mut seed) % 40 {
                             at += (rng(&mut seed) % 600) & !3;
                             let n = match rng(&mut seed) % 4 {
@@ -720,7 +725,7 @@ mod tests {
                                 break;
                             }
                             for b in &mut cpu[at..at + n] {
-                                *b = b.wrapping_add(1 + round as u8);
+                                *b = b.wrapping_add((round as u8).wrapping_add(1));
                             }
                             // (Split at page ends, as a refresh tells them.)
                             let mut a = at;

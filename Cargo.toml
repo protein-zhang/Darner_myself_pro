@@ -80,6 +80,22 @@ codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p darner --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
+# kept in its own folder so it does not evict the plain release build. Fat LTO
+# still optimises the program as one unit; several codegen units let the
+# compile before it use every core.
 [profile.diag]
 inherits = "release"
+codegen-units = 16
+
+# The quick build (`cargo build --locked --profile fast -p darner`, and what
+# `scripts\play-nvidia.ps1` makes unless given `-Build release`): release code
+# generation without the one-unit optimisation, for testing and development.
+# On a 48-thread PC (2026-12-03) a full build took less than 3 mins, vs more
+# than 10 mins for a release build.
+# The rust developers are adamant that this is slower, but I didn't notice any
+# significant FPS drop
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

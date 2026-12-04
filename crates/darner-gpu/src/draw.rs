@@ -211,15 +211,55 @@ thread_local! {
     /// pass's own per frame.
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
     /// Entries of tables not made afresh that the list of this epoch
+    /// Direct-mapped O(1) cache of table entries this recording epoch
     /// ([`HostList::epoch`]) brought up to date, and whether that read the
     /// tested depth target ([`table_same`]).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static SAME_ENTRIES: std::cell::RefCell<SameEntryCache> =
+        const { std::cell::RefCell::new(SameEntryCache::new()) };
 }
 
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
 /// what, the record, the depth target the draw only tests.
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
+
+struct SameEntryCache {
+    slots: Vec<(u64, SameEntry, bool)>,
+}
+
+impl SameEntryCache {
+    const SIZE: usize = 512;
+
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    #[inline]
+    fn slot_index(key: &SameEntry) -> usize {
+        let mut h = key.0 ^ (key.1 as u64).rotate_left(17) ^ key.3[0].rotate_left(7) ^ key.3[1];
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (h >> (64 - 9)) as usize // 512 slots
+    }
+
+    #[inline]
+    fn get(&self, epoch: u64, key: &SameEntry) -> Option<bool> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let idx = Self::slot_index(key);
+        let (slot_epoch, slot_key, depth) = &self.slots[idx];
+        (*slot_epoch == epoch && slot_key == key).then_some(*depth)
+    }
+
+    #[inline]
+    fn insert(&mut self, epoch: u64, key: SameEntry, depth: bool) {
+        if self.slots.is_empty() {
+            let empty_key: SameEntry = (0, 0, ResourceType::Cbv, [0; 4], 0);
+            self.slots.resize(Self::SIZE, (0, empty_key, false));
+        }
+        let idx = Self::slot_index(&key);
+        self.slots[idx] = (epoch, key, depth);
+    }
+}
 
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`DARNER_BAKE_SOURCES=0`: off).
@@ -558,7 +598,9 @@ fn windows() -> bool {
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
+/// to wait that do not pass through its lists' methods is not known. An
+/// execution whose record lies in a range shaders were declared to write
+/// since the pass ([`HostList::batch_written`]) opens a new batch here too.
 ///
 /// `DARNER_INDIRECT_BATCH=3`: as 2, but neither the title's waits nor its
 /// draws end the batch: an execution whose record lies in a range shaders
@@ -698,6 +740,10 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Active per-list 32-slot dynamic descriptor slab:
+    /// (title heap, host heap id, next slot, remaining slots).
+    /// The slab's full range is already recorded in `dynamic`.
+    dyn_slab: (usize, u64, u32, u32),
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -771,6 +817,7 @@ impl State {
         // ranges are one slot, and the per-range locks cost several ms a frame (issue 4591).
         crate::descriptor::release_dynamic_batch(&self.dynamic, true);
         self.dynamic.clear();
+        self.dyn_slab = (0, 0, 0, 0);
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -790,6 +837,7 @@ impl State {
         }
         crate::descriptor::release_dynamic_batch(&self.dynamic, retire_resources);
         self.dynamic.trim();
+        self.dyn_slab = (0, 0, 0, 0);
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, retire_resources);
         }
@@ -897,6 +945,27 @@ pub(crate) fn take_dropped() -> u64 {
 /// Draws, mesh dispatches and dispatches dropped since the start.
 pub(crate) fn dropped_all() -> u64 {
     DROPPED.load(Ordering::Relaxed)
+}
+
+/// Draws and dispatches not run on purpose since the start: of a pipeline left out by design
+/// (`pipeline::is_left_out`, also in the frame line's left-out count) or a stage of the
+/// ray-tracing structure builder while it is off. Kept out of [`DROPPED`], which the F2 advisor
+/// reads as shaders that cannot be converted yet (CodeFloe #250: 3,124 shown with RT off and no
+/// shader failing).
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// See [`SKIPPED`].
+#[allow(dead_code)]
+pub(crate) fn skipped_all() -> u64 {
+    SKIPPED.load(Ordering::Relaxed)
+}
+
+/// Counts a draw or dispatch of `pipeline` that did not run: [`SKIPPED`] when that was on
+/// purpose, else [`DROPPED`].
+fn not_run(pipeline: This) {
+    let on_purpose = crate::pipeline::is_left_out(pipeline)
+        || (crate::pipeline::is_builder(pipeline) && !crate::pipeline::builder_runs());
+    if on_purpose { &SKIPPED } else { &DROPPED }.fetch_add(1, Ordering::Relaxed);
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
@@ -2105,6 +2174,7 @@ impl State {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n, true);
         }
+        self.dyn_slab = (0, 0, 0, 0);
         for (heap, id, first) in self.shared.drain(..) {
             SharedTables::let_go(heap, id, first, true);
         }
@@ -2785,14 +2855,7 @@ impl State {
         // this, a pipeline whose root signature the previous recording bound
         // skipped `Set*RootSignature` on the new recording, whose draws the
         // driver refused at `Close` (0x80070057).
-        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
-        if self.host_list != list_now {
-            self.host_list = list_now;
-            self.host_pipeline = 0;
-            self.host_roots = [0; 2];
-            self.host_heaps = [0; 2];
-            self.host_heaps_set = false;
-        }
+        self.follow_host_list(list);
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -2908,14 +2971,34 @@ impl State {
         true
     }
 
+    /// Clears the tracking of what the host list has bound (`host_roots`,
+    /// `host_pipeline`, `host_heaps`) when `list` is another host list, or the
+    /// same one in a new recording (its epoch changed): that recording has
+    /// none of it bound. Draws and mesh dispatches come through
+    /// [`State::prepare_for`], dispatches straight to [`State::bind`]; both
+    /// call this.
+    fn follow_host_list(&mut self, list: &HostList) {
+        let list_now = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.host_list != list_now {
+            self.host_list = list_now;
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
     /// pipeline, and per stage the user data, root views and the
     /// descriptors its tables hold.
-    /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
+    /// False if a required heap or root SRV is unavailable.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // Dispatches come here without `prepare_for`: the same check, so a
+        // dispatch first in a new recording sets its root signature, heaps
+        // and pipeline instead of trusting the last recording's.
+        self.follow_host_list(list);
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]
@@ -2979,22 +3062,15 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n_heaps = 0;
-            if let Some(h) = view_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps[n_heaps] = Some(h);
-                n_heaps += 1;
-            }
-            if n_heaps > 0 {
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps[..n_heaps]) };
-            }
+            let (Some(view), Some(sampler)) = (view_heap, sampler_heap) else {
+                self.host_heaps_set = false;
+                once!("descriptor heap unavailable; skipping draw or dispatch until both heaps can be bound");
+                return false;
+            };
+            list.keep(&view);
+            list.keep(&sampler);
+            // SAFETY: an open list, with both shader-visible heaps ready.
+            unsafe { l.SetDescriptorHeaps(&[Some(view), Some(sampler)]) };
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
@@ -3611,7 +3687,15 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
+        // (`DARNER_THIN_HEAP_ORDER`: opened before the frame's pass is
+        // marked done, held until what it finds is queued for the next
+        // submission, `crate::host::heap_order`.)
+        let ordered = crate::host::heap_order::on().then(crate::host::heap_order::open);
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+            // (Its submission waits for the pass, `heap_order::take_into`.)
+            if ordered.is_some() {
+                list.skipped_heap_pass();
+            }
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -3619,16 +3703,24 @@ impl State {
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
                 })
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(open) = ordered {
+                    crate::host::heap_order::push(open, &found);
+                }
+                found
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            let found = heap_buffer_pass(heap, host, frame);
+            if let Some(open) = ordered {
+                crate::host::heap_order::push(open, &found);
+            }
+            for (shadow, from, to) in found {
                 // (`crate::winreads` counted the pass's views, one by one.)
                 shadow.refresh_counted(list, from, to - from);
             }
@@ -3730,7 +3822,9 @@ impl State {
                     let placed = crate::descriptor::host::placed_texture(&view);
                     if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
                         let resource = resource as This;
-                        let Ok(texture) = crate::resource::host_resource_for_upload(resource) else {
+                        let Ok(texture) = crate::resource::with_bake_fallback(|| {
+                            crate::resource::host_resource_for_upload(resource)
+                        }) else {
                             host.restore_pending_list_flip(item);
                             continue;
                         };
@@ -3940,7 +4034,7 @@ impl State {
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(texture) = crate::resource::with_bake_fallback(|| crate::resource::host_resource(resource)) else {
                 // The host refused it (its creation failed).
                 n[8] += 1;
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
@@ -4338,6 +4432,16 @@ impl State {
         let frame_pass = !required && !baking && sync.is_none();
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("DARNER_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        // `DARNER_TEXTURE_CATCHUP_FULL=1` (off, under test): the catch-up also
+        // while the card is past its line. Driving fast on a 12 GB card (#300),
+        // the card stayed past it for minutes, so every pass kept the plain
+        // 8 ms a frame and stopped at its time (170 of 172 passes in 5 s) with
+        // 11,000 slots due, the oldest 8,700 frames late: roads not drawn,
+        // trees white. Most of those slots bring textures already on the card
+        // up to date, which needs no room.
+        static CATCHUP_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup_full =
+            *CATCHUP_FULL.get_or_init(|| std::env::var_os("DARNER_TEXTURE_CATCHUP_FULL").is_some_and(|v| v == "1"));
         let pressured = crate::residency::pressured();
         let vram_budget = memory.map(|[budget, ..]| budget);
         // With `DARNER_DUE_INDEX=1` and `DARNER_TEXSPK_PASS_MS` set, skip the
@@ -4349,7 +4453,8 @@ impl State {
             && let Some(cap) = texspk_pass_ms()
             && PASS_FRAME.load(Ordering::Relaxed) == frame
         {
-            let max_cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup && room && !pressured);
+            let catching = catchup && (room || catchup_full) && !pressured;
+            let max_cap = texspk_cap_ms(cap, vram_budget, room || catching, pressured, catching);
             if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
                 before(1, || {
                     host.texture_views_remade();
@@ -4410,9 +4515,17 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
+        // With thin lists and `DARNER_THIN_UPLOAD_ORDER`: open from before
+        // slots are taken out of the queue until the pass ends, so that a
+        // submission claims the uploads it records ahead of a list that
+        // reads a slot it took out (`crate::texture::hoist`).
+        let mut hoisting = (!baking && crate::texture::hoist::on()).then(crate::texture::hoist::open);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        if due.is_empty() {
+            drop(hoisting.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4520,7 +4633,7 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `DARNER_TEXTURE_CATCHUP=0` keeps the plain budget.
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let catchup_active = catchup && on_time >= 1024 && (room || catchup_full) && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4553,7 +4666,9 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                // (Past the line only with `DARNER_TEXTURE_CATCHUP_FULL=1`: the
+                // catch-up's cap then, not the plain one.)
+                let cap = texspk_cap_ms(cap, vram_budget, room || catchup_active, pressured, catchup_active);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -5332,7 +5447,7 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -5345,7 +5460,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            not_run(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -5433,19 +5548,26 @@ impl State {
             .unwrap_or(u32::MAX)
     }
 
-    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, which
-    /// is left out (`DARNER_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing structures
-    /// nearly every ray the screen-space march does not resolve reaches it, and it gives each the
-    /// sky's light: on floors seen at a grazing angle, a white grain the title's denoiser cannot
-    /// smooth (play session 2026-11-27, the house's parquet). Left out, those rays keep what the
-    /// screen-space passes found. The transparent layer's runs: left out too, glass reflections
-    /// formed in squares and slow shapes (RTX 5060 Ti, 2026-12-01). Water's are kept: without
-    /// them its reflections hold earlier frames' bytes.
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque surfaces, left
+    /// out when the title's rays find nothing to hit: ray tracing off (no structure builder, no
+    /// hardware ray tracing, [`crate::pipeline::rays_found`]). Then nearly every ray the
+    /// screen-space march does not resolve reaches it, and it gives each the sky's light: on
+    /// floors seen at a grazing angle, a white grain the title's denoiser cannot smooth (play
+    /// session 2026-11-27, the house's parquet), and tunnels lit as if open to the sky (#113).
+    /// Left out, those rays keep what the screen-space passes found. The transparent layer's
+    /// runs: left out too, glass reflections formed in squares and slow shapes (RTX 5060 Ti,
+    /// 2026-12-01). Water's are kept: without them its reflections hold earlier frames' bytes.
+    ///
+    /// With ray tracing on (software or hardware), a ray that reaches it missed for real: it
+    /// runs, so windows and glass that face the sky show the sky, not black (RTX 2080 Ti,
+    /// 2026-12-02). `DARNER_RAYMISS_KEEP=1` runs it always, `0` never.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("DARNER_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+            && !ASKED
+                .get_or_init(|| std::env::var_os("DARNER_RAYMISS_KEEP").map(|v| v != "0"))
+                .unwrap_or_else(crate::pipeline::rays_found)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6123,7 +6245,7 @@ impl State {
         };
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            not_run(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6233,13 +6355,7 @@ impl State {
         });
         if let Some(key) = &key {
             let epoch = list.epoch();
-            let known = SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                if *at != epoch {
-                    *at = epoch;
-                    seen.clear();
-                }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
-            });
+            let known = SAME_ENTRIES.with_borrow(|cache| cache.get(epoch, key));
             if let Some(depth) = known {
                 if depth {
                     TESTED_DEPTH.set((key.4, true));
@@ -6295,14 +6411,8 @@ impl State {
                 // (The epoch as it is now: what this entry changed itself it
                 // need not do again.)
                 let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
-                    }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
+                SAME_ENTRIES.with_borrow_mut(|cache| {
+                    cache.insert(epoch, key, depth);
                 });
             }
         } else if key.is_some() {
@@ -6481,10 +6591,43 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| unparked_room(heap_key.0, host, n)).or_else(|| {
-                crate::host::settle_for_fence();
+            let fast_lv = crate::descriptor::host::fast_list_views();
+            let use_slab = fast_lv && !shared_tables();
+            let mut from_slab = false;
+            let first_opt = if use_slab
+                && self.dyn_slab.0 == heap_key.0
+                && self.dyn_slab.1 == host.id()
+                && self.dyn_slab.3 >= n
+            {
+                let f = self.dyn_slab.2;
+                self.dyn_slab.2 += n;
+                self.dyn_slab.3 -= n;
+                from_slab = true;
+                Some(f)
+            } else if use_slab && n < 32 {
+                const SLAB: u32 = 32;
+                if let Some(slab_first) = host.dynamic(SLAB) {
+                    self.dynamic.push((heap_key.0, host.id(), slab_first, SLAB));
+                    self.dyn_slab = (heap_key.0, host.id(), slab_first + n, SLAB - n);
+                    from_slab = true;
+                    Some(slab_first)
+                } else {
+                    host.dynamic(n)
+                        .or_else(|| unparked_room(heap_key.0, host, n))
+                        .or_else(|| {
+                            crate::host::settle_for_fence();
+                            host.dynamic(n)
+                        })
+                }
+            } else {
                 host.dynamic(n)
-            }) else {
+                    .or_else(|| unparked_room(heap_key.0, host, n))
+                    .or_else(|| {
+                        crate::host::settle_for_fence();
+                        host.dynamic(n)
+                    })
+            };
+            let Some(first) = first_opt else {
                 // No room, but another list made a table of the same
                 // records this frame at another table: the draw reads that
                 // run, and this table's title slots are marked a table's as
@@ -6564,6 +6707,11 @@ impl State {
             }
             let recording = self.recording;
             let card_table = CARD_TABLE.get();
+            let mut copy_batch = crate::descriptor::host::CopyBatch::new();
+            if fast_lv {
+                crate::host::settle();
+            }
+            let list_epoch = list.epoch();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -6586,7 +6734,14 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some((mut listed, buf_copy)) = host.make_listed_batched(
+                        recording,
+                        list_epoch,
+                        TESTED_DEPTH.get().0,
+                        words,
+                        index,
+                        &mut copy_batch,
+                    )
                 {
                     let kind = group
                         .entry(k)
@@ -6598,6 +6753,17 @@ impl State {
                         if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
+                            }
+                        } else if let Some((shadow, address, len)) = buf_copy {
+                            // Fast path: cached buffer shadow from ListView (no listed_view(),
+                            // View::clone(), placed_texture(), or shadow::find()).
+                            shadow.refresh(list, address, len);
+                            if kind == ResourceType::Uav {
+                                if STORES.get() || !write_skip() {
+                                    shadow.shader_writes(list, address, len, 0);
+                                }
+                            } else {
+                                listed.ready = (list.epoch(), tested.0, false);
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
@@ -6696,10 +6862,11 @@ impl State {
                     }
                 }
             }
+            copy_batch.flush();
             if shared_tables() && !constants {
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
-            } else {
+            } else if !from_slab {
                 self.dynamic.push((heap_key.0, host.id(), first, n));
             }
             #[cfg(feature = "diagnostics")]
@@ -6849,7 +7016,7 @@ impl State {
         }
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            not_run(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7029,7 +7196,7 @@ impl State {
         }
         if !ran {
             list.taint_queries();
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            not_run(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -7221,7 +7388,12 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
-        if batches() == 3 && self.batch.is_some() && list.batch_written(arguments, len) {
+        // (Also with 2: a record a shader since the pass is declared to write is clamped after
+        // that shader. The title's meshlet culling runs three indirect dispatches with no wait
+        // between them, the last reading arguments the first two write; clamped in their batch,
+        // it read stale ones, and an Arc A770 lost its device there, about 110 s in, in both
+        // fast runs, but not with each dispatch clamped on its own (VIctory-NVIDIA's docs/arc-a770.md).)
+        if batches() >= 2 && self.batch.is_some() && list.batch_written(arguments, len) {
             self.batch = None;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BatchArgsWritten, 1);
@@ -7241,7 +7413,7 @@ impl State {
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
-        if batches() == 3 {
+        if batches() >= 2 {
             list.batch_opened();
         }
         Some((scratch, at, SLOT, true))
@@ -7301,7 +7473,7 @@ impl State {
             return false;
         };
         if kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque surfaces (DARNER_RAYMISS_KEEP=1 runs it)");
+            once!("reflections' miss program left out for opaque surfaces: ray tracing off or DARNER_RAYMISS_KEEP=0 (=1 runs it)");
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256
@@ -7418,7 +7590,13 @@ impl State {
                             && (w.records == 1 || step == u64::from(w.step));
                         if walks {
                             let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
+                            // No whole record left before the arguments end: a window of one
+                            // would read past them (#190), so the plain stride is kept.
+                            if fit > 0 {
+                                (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit))
+                            } else {
+                                (stride, max)
+                            }
                         } else {
                             (stride, max)
                         }

@@ -272,6 +272,91 @@ fn largest_free_gap(lowest: usize, highest: usize) -> (usize, usize) {
     (best, runs)
 }
 
+/// The eight largest allocations (by allocation base) inside
+/// `[lowest, highest)`, as "base+MB kind", kind being private, mapped or
+/// image memory, for the log when the title's reservation does not fit.
+fn window_occupants(lowest: usize, highest: usize) -> Vec<String> {
+    const MEM_FREE: u32 = 0x1_0000;
+    let mut by_base: BTreeMap<usize, (usize, u32)> = BTreeMap::new();
+    let mut at = lowest;
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.State != MEM_FREE {
+            let entry = by_base.entry(info.AllocationBase as usize).or_insert((0, info.Type));
+            entry.0 += info.RegionSize;
+        }
+        at = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    let mut all: Vec<(usize, usize, u32)> = by_base.into_iter().map(|(b, (s, t))| (b, s, t)).collect();
+    all.sort_by_key(|a| std::cmp::Reverse(a.1));
+    all.into_iter()
+        .take(8)
+        .map(|(base, size, kind)| {
+            let kind = match kind {
+                0x2_0000 => "private",
+                0x4_0000 => "mapped",
+                0x100_0000 => "image",
+                _ => "other",
+            };
+            format!("{base:#x}+{} {kind}", size >> 20)
+        })
+        .collect()
+}
+
+/// File names of the modules (DLLs) mapped inside `[lowest, highest)`.
+/// Programs that inject DLLs into every process (overlays, desktop tweakers,
+/// GPU tools) can land inside the title's window and split it so that the
+/// title's large reservations no longer fit (a Fluxer report, 2026-12-02:
+/// Windhawk and its mods plus an OSD DLL; largest free run 6,143 MB for a
+/// 6,236 MB reservation, then 1,863 MB for 2,414 MB).
+fn modules_in_window(lowest: usize, highest: usize) -> Vec<String> {
+    const MEM_IMAGE: u32 = 0x100_0000;
+    let mut names: Vec<String> = Vec::new();
+    let mut at = lowest;
+    while at < highest {
+        // SAFETY: plain data, filled by the call.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is an out-parameter of the right size.
+        let n = unsafe {
+            VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        if n == 0 || info.RegionSize == 0 {
+            break;
+        }
+        if info.Type == MEM_IMAGE {
+            let mut buf = [0u16; 520];
+            // SAFETY: the allocation base of an image region is its module
+            // handle; `buf` is writable for its length.
+            let len = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(
+                    info.AllocationBase as _,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                )
+            } as usize;
+            if len > 0 {
+                let name = String::from_utf16_lossy(&buf[..len]);
+                // The title's own image and ours belong there.
+                let file = name.rsplit(['\\', '/']).next().unwrap_or(&name).to_ascii_lowercase();
+                let ours = file.starts_with("darner");
+                if !ours && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        at = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    }
+    names
+}
+
 /// Whether the title's reservations in its window are placed at an address
 /// our own walk of the window found ([`reserve_first_fit`]), not by the
 /// system's search (`DARNER_XMEM_OWN_SEARCH=0`: the system's, as before).
@@ -464,6 +549,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
     }
+    // A reservation that picks its place waits while the window is held for NVIDIA's
+    // libraries (`DARNER_DLSS_WINDOW_HOLD=1`, #238).
+    let _window = base.is_null().then(darner_gpu::title_window::allocating);
     // The title's graphics heap as private memory ([`private_heap`]; only
     // with `DARNER_HEAP_TWIN=1` and the build's heap known).
     if base.is_null()
@@ -509,6 +597,8 @@ pub extern "system" fn XMemVirtualAlloc(
         // sub-regions of a shared placed buffer).
         if !base.is_null() {
             note_gpu_protection(base as usize, size, asked);
+            // (The 32-bit heap's parts are given their protection here.)
+            noncoherent_no_back(asked as u64, flags, base as usize, size);
         }
         return base;
     }
@@ -587,6 +677,22 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc: no room at first in the title's window"
         );
+        static NAMED: std::sync::Once = std::sync::Once::new();
+        NAMED.call_once(|| {
+            tracing::warn!(
+                largest = window_occupants(lowest, highest).join(", "),
+                "XMemVirtualAlloc: the largest things in the title's window (base+size MB kind)"
+            );
+            let modules = modules_in_window(lowest, highest);
+            if !modules.is_empty() {
+                tracing::warn!(
+                    modules = modules.join(", "),
+                    "XMemVirtualAlloc: DLLs are loaded inside the title's window and split it; \
+                     programs that inject into every process (overlays, desktop tweakers such as Windhawk, \
+                     GPU tools' on-screen displays) do this: exclude darner.exe in them or close them"
+                );
+            }
+        });
     }
     if at.is_null() && watch_placement {
         // Keep the title's placement usable if the host refuses to watch it.
@@ -666,8 +772,39 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
         tracing::info!(at = format_args!("{:#x}", at as usize), size, "renderer port 1: a 32-bit graphics reservation of the title (its pages are arranged in address order when mapped)");
     }
+    if !at.is_null() {
+        noncoherent_no_back(asked as u64, flags, at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// `DARNER_NONCOHERENT_NO_BACK=1` (ported from the Scarlett tree, where it is on by default;
+/// `darner play` sets it): graphics memory (GPU read-only, or written by the GPU but not asked
+/// to be kept coherent with the CPU's caches: no `PAGE_GRAPHICS_COHERENT`, 0x20000, per the
+/// GDK's XMemVirtualAlloc) is treated as write-combined memory is (`DARNER_WC_NO_BACK`): what
+/// shaders write there is not copied back into title memory. On the console the CPU cannot
+/// rely on reading such GPU writes without cache maintenance of its own; the memory where it
+/// does is marked coherent (the 1.16 GB block). Measured there: frame 42.4-43.6 -> 39.6-39.8 ms.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const GRAPHICS: u64 = 0x3; // XMEM_GRAPHICS (and the 32-bit form)
+    const COHERENT: u64 = 0x2_0000; // PAGE_GRAPHICS_COHERENT
+    // GPU access given now (read-only, read-write or execute): a reservation with none (0x801,
+    // the 32-bit heap's 0x1) is left alone; its parts are noted with their own protections.
+    const GPU_ACCESS: u64 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("DARNER_NONCOHERENT_NO_BACK").is_some_and(|v| v == "1"));
+    if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes are not copied back (DARNER_NONCOHERENT_NO_BACK)"
+    );
+    darner_gpu::title_memory_write_combined(at, size);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -688,6 +825,15 @@ fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) 
         tracing::info!(
             "title memory asked for as protection {protect:#x}, kind {kind:#x}, flags {flags:#x}: {n} times, {} MB, last {at:#x}+{size:#x}",
             bytes >> 20
+        );
+    }
+    if at != 0 && size != 0 && (kind & MEM_COMMIT) != 0 {
+        let class = darner_gpu::stream_retire::PoolClass::from_gdkx(flags as u32, protect);
+        darner_gpu::stream_retire::record_mapped(
+            at,
+            size,
+            class,
+            darner_gpu::stream_retire::next_alloc_id(),
         );
     }
 }
@@ -1566,6 +1712,10 @@ impl Pages {
         REUSING.call_once(|| {
             tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
         });
+        // From here on numbers come from the free runs only: those never
+        // given, from `next_page` up, count as free there, and a later
+        // `take` that fit in order gave one of them a second time.
+        self.next_page = PAGE_LIMIT;
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
         free_run(used, len)
@@ -2780,6 +2930,12 @@ fn alias_runs() -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    darner_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `darner_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return one_after_another(ranges);
     }
@@ -2981,7 +3137,9 @@ fn map_aliases_by_page(pages: &[(usize, Option<usize>)]) -> bool {
     // will be then.
     {
         let _busy = Busy::begin();
-        let _changing = darner_gpu::title_memory_remapping();
+        // Read-only pre-check: taking `title_memory_remapping()` (`ALL`) here
+        // would stall every concurrent range-locked GPU reader across the whole
+        // address space even though no page mapping changes until the loop below.
         let physical = physical();
         if let Some(from) = missing_source(pages, |page| physical.slice_at(page).is_some()) {
             tracing::warn!(from = format_args!("{from:#x}"), "a page-mapping copy from a page that is not mapped: nothing changed");
@@ -3262,6 +3420,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     count(Soft::Gone, 1);
                     if op.slice.is_none() {
                         physical.holes.insert(op.at, PAGE);
+                        darner_gpu::stream_retire::record_unmapped(op.at, PAGE);
                     }
                     op.own = true;
                     continue;
@@ -3296,10 +3455,17 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 darner_gpu::title_memory_remapped(op.at, PAGE);
                 darner_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 real_noted(op.at, PAGE, &slice);
+                darner_gpu::stream_retire::record_mapped(
+                    op.at,
+                    PAGE,
+                    darner_gpu::stream_retire::PoolClass::GpuPrimary,
+                    darner_gpu::stream_retire::next_alloc_id(),
+                );
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
+                darner_gpu::stream_retire::record_unmapped(op.at, PAGE);
             }
             _ => ok &= done,
         }
@@ -3448,6 +3614,12 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     // What the range shows now, for the GPU side's in-place census.
     darner_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     real_noted(base, len, &slice);
+    darner_gpu::stream_retire::record_mapped(
+        base,
+        len,
+        darner_gpu::stream_retire::PoolClass::GpuPrimary,
+        darner_gpu::stream_retire::next_alloc_id(),
+    );
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3660,6 +3832,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             // unmap; its own placeholder is there, and what stays of it
             // stays lazy.
             count(Soft::Gone, 1);
+            let un_from = at.max(base);
+            let un_to = (at + size).min(end);
+            if un_to > un_from {
+                darner_gpu::stream_retire::record_unmapped(un_from, un_to - un_from);
+            }
             if at >= base && at + size <= end {
                 physical.holes.insert(at, size);
             }
@@ -3684,9 +3861,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         });
         if gone != 0 {
             views_counted(darner_gpu::memcalls::Fix::ViewsUnmapped);
-        }
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
+            let un_from = at.max(base);
+            let un_to = (at + size).min(end);
+            if un_to > un_from {
+                darner_gpu::stream_retire::record_unmapped(un_from, un_to - un_from);
+            }
+            if at >= base && at + size <= end {
+                physical.holes.insert(at, size);
+            }
         }
         if at < base {
             views_counted(darner_gpu::memcalls::Fix::ViewsRemainder);
@@ -4025,6 +4207,12 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     shown_mut().note(base, len, &slice);
     darner_gpu::title_memory_remapped(base, len);
     darner_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    darner_gpu::stream_retire::record_mapped(
+        base,
+        len,
+        darner_gpu::stream_retire::PoolClass::GpuPrimary,
+        darner_gpu::stream_retire::next_alloc_id(),
+    );
     physical.views.insert(base, (len, slice));
     if let Some(who) = who {
         count(Soft::Noted, 1);
@@ -4409,7 +4597,10 @@ fn title_memory_own() -> bool {
 fn title_used(process_commit: usize, own: Option<u64>, limit: usize, mode: TitleMemory) -> usize {
     let kept = || process_commit.min(limit / 100 * 85);
     match (mode, own) {
-        (TitleMemory::Own, Some(own)) => usize::try_from(own).unwrap_or(usize::MAX),
+        // Held under the same 85 % as unset: a walk that counted past the limit told the title
+        // 0 MB available (seen at a crash on an RX 9060 XT, Series S, 2026-12-03, available 0 of
+        // 7,776 MB with 6.6 GB committed; that crash itself came without `own` too).
+        (TitleMemory::Own, Some(own)) => usize::try_from(own).unwrap_or(usize::MAX).min(limit / 100 * 85),
         (TitleMemory::Process, _) => process_commit,
         _ => kept(),
     }
@@ -4585,6 +4776,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0 && kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        darner_gpu::stream_retire::record_unmapped(address as usize, size);
+    }
     if ok != 0
         && kind & MEM_COALESCE_PLACEHOLDERS != 0
         && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
@@ -5228,6 +5422,11 @@ mod tests {
         assert_eq!(title_used(process, None, limit_bytes, TitleMemory::Own), process.min(limit_bytes / 100 * 85));
         assert_eq!(title_used(1 << 20, None, limit_bytes, TitleMemory::Kept), 1 << 20, "under the limit: as it is");
         assert!(title_used(usize::MAX, Some(own), limit_bytes, TitleMemory::Kept) < limit_bytes);
+        assert_eq!(
+            title_used(process, Some(limit + (1 << 30)), limit_bytes, TitleMemory::Own),
+            limit_bytes / 100 * 85,
+            "its own counted past the limit: still something available"
+        );
         // SAFETY: plain data; zero is a valid value.
         let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         title_memory_status(&mut s, limit, process as u64);
@@ -5316,6 +5515,15 @@ mod tests {
         // Then the lowest free run, still packed into 21 bits.
         assert_eq!(table.take(3), Some(FIRST_PAGE));
         assert_eq!(table.take(usize::MAX), None);
+        // A run taken when the numbers left in order are too few may hold
+        // those numbers: they are never given in order after it.
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        assert_eq!(table.take(1), Some(FIRST_PAGE), "from the free runs, not past them");
         let f = |k: usize| FIRST_PAGE + k * FRAMES;
         assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
         assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
