@@ -1,6 +1,7 @@
 //! What the settings menu (`menu.rs`), the stats panel, the start's notice and the advisor
 //! (`panel.rs`) are drawn with: a canvas of Windows' own text drawing (GDI, anti-aliased:
-//! Segoe UI for headings, Consolas where columns must line up), each text with a drop shadow,
+//! Segoe UI for headings, Consolas where columns must line up, Microsoft YaHei UI for
+//! Chinese), each text with a drop shadow,
 //! and its pixels in the bytes of the swap chain's format. Also the measures every box is
 //! scaled by, the colours they share, and the old 5x7 dot letters ([`glyph`]), which still
 //! say which characters a save's name is shown with.
@@ -16,6 +17,7 @@ pub(super) type Rgb = (u8, u8, u8);
 /// The faces: headings, and the rows and numbers that line up.
 pub(super) const HEAD: &str = "Segoe UI";
 pub(super) const MONO: &str = "Consolas";
+const CHINESE: &str = "Microsoft YaHei UI";
 
 /// The colours of every box.
 pub(super) mod theme {
@@ -138,6 +140,8 @@ unsafe extern "system" {
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+    #[cfg(test)]
+    fn GetGlyphIndicesW(hdc: *mut c_void, text: *const u16, count: i32, glyphs: *mut u16, flags: u32) -> u32;
     fn GdiFlush() -> i32;
 }
 
@@ -167,6 +171,16 @@ impl Face {
 
     pub(super) const fn head(px: u32) -> Face {
         Face { name: HEAD, px, bold: true }
+    }
+
+    /// Pick the same system Chinese font for measurement and drawing. English keeps its
+    /// existing face and column widths; no font data is bundled with the program.
+    fn for_text(self, text: &str) -> Face {
+        if !text.is_ascii() && text.chars().any(|c| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{323af}')) {
+            Face { name: CHINESE, ..self }
+        } else {
+            self
+        }
     }
 }
 
@@ -300,7 +314,7 @@ impl Canvas {
                 0,
                 0,
                 0,
-                0,
+                u32::from(face.name == CHINESE), // DEFAULT_CHARSET for the system Chinese face.
                 0,
                 0,
                 ANTIALIASED_QUALITY,
@@ -323,7 +337,7 @@ impl Canvas {
         if utf16.is_empty() {
             return 0;
         }
-        self.with_face(face, |hdc| {
+        self.with_face(face.for_text(text), |hdc| {
             let mut size = GdiSize { cx: 0, cy: 0 };
             // SAFETY: `utf16` holds the characters counted; room for the answer.
             unsafe { GetTextExtentPoint32W(hdc, utf16.as_ptr(), utf16.len() as i32, &mut size) };
@@ -357,7 +371,7 @@ impl Canvas {
         if utf16.is_empty() {
             return;
         }
-        self.with_face(face, |hdc| {
+        self.with_face(face.for_text(text), |hdc| {
             let count = utf16.len() as i32;
             // SAFETY: `utf16` holds the characters drawn; GDI clips to the picture.
             unsafe {
@@ -639,6 +653,56 @@ mod tests {
         let alphas: Vec<u8> = (0..40usize).flat_map(|y| (0..200usize).map(move |x| (x, y))).map(|(x, y)| see[y * 1024 + x * 4 + 3]).collect();
         assert!(alphas.contains(&0) && alphas.contains(&0xFF));
         assert_eq!(&see[..4], &[theme::BG.0, theme::BG.1, theme::BG.2, 0]);
+    }
+
+    /// Chinese uses real system glyphs, with the same measured edge for left and right
+    /// alignment. A bare Windows runner may omit the optional Chinese font family.
+    #[test]
+    fn chinese_text_is_drawn_and_measured() {
+        let mut c = Canvas::new(240, 40).expect("a canvas");
+        let face = Face::mono(16, false);
+        let chinese: Vec<u16> = "简体中文".encode_utf16().collect();
+        let has_glyphs = c.with_face(face.for_text("简体中文"), |hdc| {
+            let mut glyphs = vec![0u16; chinese.len()];
+            // SAFETY: the UTF-16 input and output have the same length; GDI writes only
+            // those glyph indices. Flag 1 marks a missing glyph with 0xffff.
+            let result = unsafe { GetGlyphIndicesW(hdc, chinese.as_ptr(), chinese.len() as i32, glyphs.as_mut_ptr(), 1) };
+            result != u32::MAX && !glyphs.contains(&u16::MAX)
+        });
+        if !has_glyphs {
+            return;
+        }
+        let text = "语言 / Language: 简体中文";
+        let width = c.text_width(text, face);
+        assert!(width > 0 && width < 220, "{width}");
+        let lit = |c: &Canvas, x0: u32, x1: u32| (x0..x1).any(|x| (0..40).any(|y| c.pixel(x, y) != theme::BG));
+        c.clear(theme::BG);
+        c.text(10, 8, text, face, theme::TEXT, 0);
+        assert!(lit(&c, 10, 10 + width as u32));
+        assert!(!lit(&c, 0, 9) && !lit(&c, 12 + width as u32, 240));
+        c.clear(theme::BG);
+        c.text_right(230, 8, text, face, theme::CYAN, 0);
+        assert!(lit(&c, 230 - width as u32, 230));
+        assert!(!lit(&c, 0, 228 - width as u32) && !lit(&c, 232, 240));
+    }
+
+    /// Pixel fitting never splits UTF-8, including where truncation removes the last
+    /// Chinese character and the remaining English text uses its original font again.
+    #[test]
+    fn mixed_text_is_fitted_at_character_boundaries() {
+        let mut c = Canvas::new(240, 40).expect("a canvas");
+        let face = Face::mono(16, false);
+        for text in ["语言 / Language", "English 中文", "简体中文"] {
+            let width = c.text_width(text, face);
+            assert!(width > 0);
+            assert_eq!(c.fitted(text, face, width), text);
+            for room in 0..width {
+                let fitted = c.fitted(text, face, room);
+                assert!(text.starts_with(fitted) && text.is_char_boundary(fitted.len()));
+                assert!(c.text_width(fitted, face) <= room, "{fitted} in {room}");
+            }
+            assert_eq!(c.fitted(text, face, 0), "");
+        }
     }
 
     /// Every character the dot letters have is one a save's name may be shown with.

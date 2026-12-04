@@ -359,6 +359,10 @@ suggests what to change.
 | --- | --- | --- | --- | --- |
 | **PRESETS** | CUSTOM, ULTRA PERFORMANCE, LOW, MEDIUM, HIGH, VERY HIGH, MAX (HIGHEST QUALITY) | **CUSTOM** | Sets resolution, console, DLSS, ray tracing and the lighting rows at once (see the table below). Changing any of those rows afterwards turns it back to CUSTOM. Needs a restart. | The biggest single lever. ULTRA PERFORMANCE gives the most fps and uses the least memory. MAX is the heaviest by far. |
 | **PAGE** | PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
+| **LANGUAGE / 语言** | ENGLISH, 简体中文 | **ENGLISH** | Changes the F1 menu's labels, choices and help text immediately. The choice is saved for later starts. The game's own language is set in the game. | None. |
+
+中文菜单：按 **F1**，在顶部 **LANGUAGE / 语言** 一行用左右键选择 **简体中文**。
+菜单会立即切换并自动保存，下次启动仍使用中文；选择 **English** 可切回英文。
 
 What each preset sets:
 

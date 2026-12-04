@@ -21,6 +21,9 @@
 //! this run. The `DARNER_MENU_...` settings are the launcher's own choices
 //! (DLSS mode, frame generation, frame rate, console, picture size), which it
 //! turns into the layer's switches; the others are the switches themselves.
+//! The language row is a display preference: English and Simplified Chinese switch at
+//! once, after the view is built, so translated labels never become engine switches or
+//! the strings used to confirm a destructive action (`menu/locale.rs`).
 //!
 //! In every build, as the stats panel is. Drawn as that panel is (`font.rs`):
 //! anti-aliased text in the theme's colours on a dark box, scaled by the
@@ -47,6 +50,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::font::{Canvas, Face, Rgb, border, bpp, glyph, layout_scale, s, shadow, text_px, theme, ui_scale};
 use super::{Host, HostList, transition};
+
+mod locale;
+
+/// Only the menu's displayed text changes; saved setting names and values stay the same.
+const LANGUAGE: &str = "DARNER_MENU_LANGUAGE";
 
 /// The longest line of text in the box, in characters: what a row does, a note.
 const COLUMNS: u32 = 60;
@@ -309,6 +317,7 @@ const ITEMS: &[Item] = &[
     Item { var: PRESET, label: "PRESETS", values: &[("custom", "CUSTOM"), ("ultra", "ULTRA PERFORMANCE"), ("low", "LOW"), ("medium", "MEDIUM"), ("high", "HIGH"), ("veryhigh", "VERY HIGH"), ("max", "MAX (HIGHEST QUALITY)")], live: false },
     // Which rows are shown under it (`page_of`).
     Item { var: PAGE, label: "PAGE", values: &[("picture", "PICTURE"), ("lighting", "LIGHTING"), ("memory", "MEMORY"), ("framegen", "FRAME GENERATION"), ("display", "DISPLAY AND INFO"), ("stats", "STATS PANEL"), ("controls", "CONTROLS"), ("tools", "TOOLS (SHADERS, SAVES, RESET)"), ("advanced", "ADVANCED (FOR TESTS)")], live: false },
+    Item { var: LANGUAGE, label: "LANGUAGE / 语言", values: &[("en", "ENGLISH"), ("zh-CN", "简体中文")], live: true },
     // The size the game draws at: the Series X sizes, or in their place the Series S ones.
     Item { var: X_RES, label: "RESOLUTION", values: &[("1440", "2560X1440"), ("1080to1440", "1920X1080 TO 2560X1440"), ("4k", "3840X2160")], live: false },
     Item { var: S_RES, label: "RESOLUTION", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (ARMS FLICKER)")], live: false },
@@ -401,6 +410,11 @@ const ITEMS: &[Item] = &[
 /// (`every_line_says_what_it_does`).
 fn about_item(var: &str) -> [&'static str; 3] {
     match var {
+        LANGUAGE => [
+            "THE F1 MENU'S LANGUAGE: ENGLISH OR SIMPLIFIED CHINESE.",
+            "CHANGES AT ONCE AND IS SAVED FOR THE NEXT START.",
+            "THE GAME'S OWN LANGUAGE IS SET IN THE GAME.",
+        ],
         PAGE => [
             "WHICH ROWS ARE SHOWN: LEFT AND RIGHT TURN THE PAGE.",
             "PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY,",
@@ -788,7 +802,8 @@ impl Then {
 }
 
 fn get(var: &str) -> String {
-    std::env::var(var).unwrap_or_default()
+    let value = std::env::var(var).unwrap_or_default();
+    if var == LANGUAGE && value != "zh-CN" { "en".to_owned() } else { value }
 }
 
 /// Where the menu saves: the file `DARNER_MENU_FILE` names (`darner play` sets it); else,
@@ -1293,6 +1308,34 @@ struct View {
 }
 
 impl View {
+    /// Translate the finished view, after the original labels have determined behaviour
+    /// and colours. Internal values, confirmation notes and file names stay untouched.
+    fn localised(mut self) -> View {
+        self.title = locale::text(self.title);
+        self.hint = locale::text(self.hint);
+        self.help = locale::text(self.help);
+        self.lead = self.lead.map(locale::text);
+        self.about = self.about.map(locale::text);
+        self.note = locale::message(&self.note);
+        for row in &mut self.rows {
+            match row {
+                Row::Setting { label, value, mark, .. } => {
+                    *label = locale::text(label);
+                    *value = locale::message(value);
+                    *mark = locale::text(mark);
+                }
+                Row::Bind { label, value } => {
+                    *label = locale::text(label);
+                    if value == "NONE" {
+                        *value = locale::text("NONE").to_owned();
+                    }
+                }
+                Row::Line { text, .. } => *text = locale::message(text),
+            }
+        }
+        self
+    }
+
     /// The slot of the first row: after the lead, if there is one.
     fn first_slot(&self) -> usize {
         usize::from(self.lead.is_some())
@@ -1403,7 +1446,7 @@ fn render(view: &View, layout: &Layout) -> Option<Canvas> {
             }
             Row::Bind { label, value } => {
                 c.text(l.label_x as i32, y, label, face, name, shade);
-                let colour = if value == "NONE" { theme::MUTED } else { theme::CYAN };
+                let colour = if value == "NONE" || value == locale::text("NONE") { theme::MUTED } else { theme::CYAN };
                 let value = c.fitted(value, face, right - l.value_x as i32);
                 c.text(l.value_x as i32, y, value, face, colour, shade);
             }
@@ -1594,7 +1637,7 @@ impl Menu {
             return action < CLOSE && page != "tools";
         }
         ITEMS.get(row).is_some_and(|i| {
-            (if series_s { i.var == X_RES } else { i.var == S_RES }) || (i.var != PRESET && i.var != PAGE && page_of(i.var) != page)
+            (if series_s { i.var == X_RES } else { i.var == S_RES }) || (i.var != PRESET && i.var != PAGE && i.var != LANGUAGE && page_of(i.var) != page)
         })
     }
 
@@ -1667,6 +1710,11 @@ impl Menu {
     }
 
     fn view_with_streamline(&self, streamline_configured: bool) -> View {
+        let view = self.untranslated_view(streamline_configured);
+        if self.value(LANGUAGE) == "zh-CN" { view.localised() } else { view }
+    }
+
+    fn untranslated_view(&self, streamline_configured: bool) -> View {
         if self.picking {
             return self.pick_view();
         }
@@ -1927,6 +1975,10 @@ impl Menu {
     /// A setting the build reads at each use: changed in this run's environment at once.
     fn apply_live(&self, i: usize) {
         let (var, value) = (ITEMS[i].var, &self.values[i]);
+        // The view reads this menu's choice directly, with no process-wide language state.
+        if var == LANGUAGE {
+            return;
+        }
         // SAFETY: the variables changed here are read by this build with
         // std::env::var at each use; Windows' environment block is locked by
         // the process heap's routines, and std holds its own lock.
@@ -3470,8 +3522,8 @@ mod tests {
         let mut menu = blank_menu();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (preset, console, x, s, dlss, rt) = (at(PRESET), at(CONSOLE), at(X_RES), at(S_RES), at(DLSS), at(RT));
-        // At the very top, then the resolution, then the console.
-        assert_eq!((preset, x, s, console), (0, 2, 3, 4));
+        // Preset, page and language stay above the resolution and console rows.
+        assert_eq!((preset, at(PAGE), at(LANGUAGE), x, s, console), (0, 1, 2, 3, 4, 5));
         "custom".clone_into(&mut menu.values[preset]);
         // Left and right only pick: nothing is set until Enter.
         let before = menu.values.clone();
@@ -3533,6 +3585,8 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
         };
         let mut menu = blank_menu();
+        let language = ITEMS.iter().position(|i| i.var == LANGUAGE).unwrap();
+        menu.values[language] = get(LANGUAGE);
         let page = ITEMS.iter().position(|i| i.var == PAGE).unwrap();
         for (n, (value, _)) in ITEMS[page].values.iter().enumerate() {
             (*value).clone_into(&mut menu.values[page]);
@@ -3746,6 +3800,38 @@ mod tests {
                 None => std::env::remove_var("DARNER_HOME"),
             }
         }
+    }
+
+    #[test]
+    fn language_changes_the_view_and_persists_without_changing_game_settings() {
+        with_temp_settings_file(|path| {
+            std::fs::write(path, "DARNER_UNRELATED_SETTING=kept\n").unwrap();
+            let mut menu = blank_menu();
+            let row = ITEMS.iter().position(|i| i.var == LANGUAGE).unwrap();
+            let before = menu.values.clone();
+            assert_eq!(menu.view().title, TITLE);
+            menu.change_and_save(row, 1);
+            assert_eq!(menu.value(LANGUAGE), "zh-CN");
+            assert_ne!(menu.view().title, TITLE);
+            assert_eq!(menu.note, "SAVED. ON NOW");
+            assert_ne!(menu.view().note, menu.note);
+            for (i, value) in before.iter().enumerate().filter(|(i, _)| *i != row) {
+                assert_eq!(&menu.values[i], value, "{} changed with the language", ITEMS[i].var);
+            }
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains("DARNER_MENU_LANGUAGE=zh-CN\r\n"));
+            assert!(saved.contains("DARNER_UNRELATED_SETTING=kept\r\n"));
+            // A translated confirmation must not replace the key the action compares.
+            menu.note = CONFIRM_CLEAR.to_owned();
+            assert_ne!(menu.view().note, CONFIRM_CLEAR);
+            assert_eq!(menu.note, CONFIRM_CLEAR);
+            menu.change_and_save(row, -1);
+            assert_eq!(menu.view().title, TITLE);
+            assert_eq!(menu.values, before);
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains("DARNER_MENU_LANGUAGE=en\r\n"));
+            assert!(!saved.contains("DARNER_MENU_LANGUAGE=zh-CN"));
+        });
     }
 
     #[test]
@@ -4091,7 +4177,7 @@ mod tests {
 
     /// Whether Windows' text drawing has every character of `line` in the menu's faces.
     fn drawable(line: &str) -> bool {
-        line.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        line.chars().all(|c| !c.is_control())
     }
 
     /// Text widths, each measured once.
@@ -4208,6 +4294,48 @@ mod tests {
         }
     }
 
+    /// Chinese uses proportional system glyphs: character counts alone cannot establish
+    /// that a label, choice or explanation fits the existing menu and mouse hit bands.
+    #[test]
+    fn chinese_rows_and_explanations_fit_at_every_scale() {
+        let mut m = Measure::new();
+        for pct in SCALES {
+            let layout = Layout::new(pct);
+            for item in ITEMS {
+                let rows: Vec<Row> = item.values.iter().map(|(_, value)| Row::Setting {
+                    label: item.label, value: (*value).to_owned(), colour: theme::TEXT,
+                    mark: if item.var == PAGE { "" } else { "*LIVE" },
+                }).collect();
+                for rows in rows.chunks(ROWS) {
+                    let view = View {
+                        title: TITLE, hint: "F1 OR ESC CLOSES",
+                        help: "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT",
+                        lead: None, rows: rows.to_vec(), picked: None,
+                        about: about_item(item.var), about_colour: theme::CYAN,
+                        note: "* = CHANGED: APPLIES AT THE NEXT START UNLESS LIVE".to_owned(),
+                    }.localised();
+                    assert_fits(&view, &layout, &mut m);
+                }
+            }
+            let mut menu = blank_menu();
+            let language = ITEMS.iter().position(|i| i.var == LANGUAGE).unwrap();
+            menu.values[language] = "zh-CN".to_owned();
+            turn_to(&mut menu, "tools");
+            for action in 0..ACTIONS.len() {
+                menu.at = ITEMS.len() + action;
+                assert_fits(&menu.view(), &layout, &mut m);
+            }
+            menu.picking = true;
+            assert_fits(&menu.view(), &layout, &mut m);
+            menu.picking = false;
+            menu.binds = Some(binds::Binds::of(""));
+            for row in 0..=binds::ROWS.len() {
+                menu.binds.as_mut().unwrap().at = row;
+                assert_fits(&menu.view(), &layout, &mut m);
+            }
+        }
+    }
+
     /// The row picked lies on a bar with a mark at its left, as wide as the band a click on
     /// it is taken in; a value's arrows are drawn at the same place picked or not.
     #[test]
@@ -4299,7 +4427,7 @@ mod tests {
             menu.at = page;
             let rows = menu.rows();
             assert_eq!(&rows[..2], &[preset, page]);
-            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES));
+            let settings = (0..ITEMS.len()).filter(|&i| i == preset || i == page || ITEMS[i].var == LANGUAGE || (page_of(ITEMS[i].var) == *name && ITEMS[i].var != S_RES));
             let actions = (0..ACTIONS.len()).filter(|&a| *name == "tools" || a >= CLOSE).map(|a| ITEMS.len() + a);
             assert_eq!(rows, settings.chain(actions).collect::<Vec<_>>(), "{name}");
             rows.iter().for_each(|&r| on_a_page[r] += 1);
@@ -4329,7 +4457,7 @@ mod tests {
         assert_eq!(menu.values[page], ITEMS[page].values[0].0, "a full turn comes back to the first page");
         let pages = ITEMS[page].values.len() as u32;
         for (row, &count) in on_a_page.iter().enumerate() {
-            let everywhere = row == preset || row == page || row >= ITEMS.len() + CLOSE;
+            let everywhere = row == preset || row == page || ITEMS.get(row).is_some_and(|i| i.var == LANGUAGE) || row >= ITEMS.len() + CLOSE;
             // (Blank, the console is Series X: the Series S sizes are left out.)
             let want = if ITEMS.get(row).is_some_and(|i| i.var == S_RES) { 0 } else if everywhere { pages } else { 1 };
             assert_eq!(count, want, "row {row}");

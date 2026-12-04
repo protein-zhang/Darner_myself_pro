@@ -928,6 +928,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("DARNER_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
+    // A menu preference, passed through explicitly like the console and DLSS choices.
+    set("DARNER_MENU_LANGUAGE", if saved("DARNER_MENU_LANGUAGE") == Some("zh-CN") { "zh-CN" } else { "en" });
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("DARNER_MENU_")) {
         if k == "DARNER_TEXTURE_ROOM_PERCENT" {
             s.remove("DARNER_FRAMEGEN_ROOM_RESERVE");
@@ -2772,6 +2774,22 @@ DARNER_MENU_S_RES=360
     fn controller_menu_mode_survives_startup_cleanup() {
         assert!(KEPT.contains(&"DARNER_MENU_PAD"));
         assert!(!KEPT.contains(&"DARNER_MENU_ARGS"));
+    }
+
+    #[test]
+    fn menu_language_is_restored_without_changing_render_settings() {
+        let o = options();
+        let (english, _) = settings(&o, &[], None);
+        assert_eq!(english.get("DARNER_MENU_LANGUAGE").map(String::as_str), Some("en"));
+        let menu = parse_menu("DARNER_MENU_LANGUAGE=zh-CN\n");
+        let (mut chinese, _) = settings(&o, &menu, None);
+        assert_eq!(chinese.insert("DARNER_MENU_LANGUAGE".to_owned(), "en".to_owned()).as_deref(), Some("zh-CN"));
+        assert_eq!(chinese, english);
+        let mut override_language = options();
+        override_language.more.push("DARNER_MENU_LANGUAGE=en".to_owned());
+        assert_eq!(settings(&override_language, &menu, None).0, english);
+        let invalid = parse_menu("DARNER_MENU_LANGUAGE=unknown\n");
+        assert_eq!(settings(&o, &invalid, None).0, english);
     }
 
     #[test]

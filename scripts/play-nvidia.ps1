@@ -264,6 +264,7 @@ elseif ($fpsWanted -ge 1000) {
     $settings.DARNER_FRAME_INTERVAL_MS = '0'; $settings.DARNER_TITLE_FPS = '59'
 }
 else { $settings.DARNER_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
+$settings.DARNER_MENU_LANGUAGE = if ($menu['DARNER_MENU_LANGUAGE'] -eq 'zh-CN') { 'zh-CN' } else { 'en' }
 foreach ($k in $menu.Keys) {
     if ($k -like 'DARNER_MENU_*') { continue }
     if ($k -eq 'DARNER_TEXTURE_ROOM_PERCENT') { $settings.Remove('DARNER_FRAMEGEN_ROOM_RESERVE') }
